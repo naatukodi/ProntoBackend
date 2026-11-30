@@ -155,6 +155,14 @@ builder.Services.AddScoped<ICommonNoteService, CommonNoteService>();
 builder.Services.AddSingleton<FcmClient>();
 builder.Services.AddScoped<IPushNotificationService, PushNotificationService>();
 
+// claude.ai Surepass connector (SurepassMcpEndpoint): RC lookups for the report QC plugin.
+// Off until the SurepassMcp__Secret setting exists. Singleton: it holds the same-day cache
+// and the daily cap on billed lookups.
+builder.Services.AddHttpClient(SurepassRcLookup.HttpClientName, client =>
+    client.Timeout = TimeSpan.FromSeconds(60));
+builder.Services.AddSingleton(TimeProvider.System);
+builder.Services.AddSingleton<SurepassRcLookup>();
+
 // ✅ VIDEO UPLOAD CONFIGURATION
 // Configure request size limit for file uploads (100MB max)
 builder.Services.Configure<FormOptions>(options =>
@@ -213,5 +221,8 @@ app.UseWhen(
 
 // 6. Map Controllers
 app.MapControllers();
+
+// 7. claude.ai Surepass connector at /mcp/<secret> (nothing is mapped without the secret)
+app.MapSurepassMcp();
 
 app.Run();
