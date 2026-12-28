@@ -8,12 +8,12 @@ namespace Valuation.Api.Services
     public class VehicleValuationService : IVehicleValuationService
     {
         private readonly Container _container;
-        private readonly IChatGptRepository _chatGptRepo;
+        private readonly IOpenRouterRepository _ai;
         private readonly ILogger<VehicleValuationService> _logger;
 
         public VehicleValuationService(
             CosmosClient cosmosClient,
-            IChatGptRepository chatGptRepo,
+            IOpenRouterRepository ai,
             IConfiguration configuration,
             ILogger<VehicleValuationService> logger)
         {
@@ -25,7 +25,7 @@ namespace Valuation.Api.Services
             var databaseName = configuration["Cosmos:DatabaseId"] ?? "ValuationsDb";
             var containerName = configuration["Cosmos:ContainerId"] ?? "Valuations";
             _container = cosmosClient.GetContainer(databaseName, containerName);
-            _chatGptRepo = chatGptRepo;
+            _ai = ai;
             _logger = logger;
         }
 
@@ -39,7 +39,7 @@ namespace Valuation.Api.Services
         /// <summary>
         /// The stored market range, generating one on first use.
         ///
-        /// Previously every call hit OpenAI, which is why the one caller that existed
+        /// Previously every call hit the model, which is why the one caller that existed
         /// was a fire-and-forget on the AVO submit path — nobody wanted a page to wait
         /// on it. Returning what is already stored makes the endpoint cheap enough to
         /// call from the approval page itself, so a case whose warm-up failed is no
@@ -107,7 +107,7 @@ namespace Valuation.Api.Services
                 Condition = ConditionSummary(doc.InspectionDetails)
             };
 
-            var ai = await _chatGptRepo.GetVehicleValuationAsync(detailsDto, ct);
+            var ai = await _ai.GetVehicleValuationAsync(detailsDto, ct);
             if (ai is null)
             {
                 _logger.LogWarning("The valuation model returned nothing for {Valuation}.", id);
@@ -194,6 +194,12 @@ namespace Valuation.Api.Services
             if (ai.LowRange is not > 0 || ai.MidRange is not > 0 || ai.HighRange is not > 0)
             {
                 why = "one or more bands missing or not positive";
+                return false;
+            }
+            if (ai.LowRange < 1000)
+            {
+                // No vehicle sells for this little: the answer was in thousands or lakhs.
+                why = $"amounts not in rupees ({ai.LowRange}/{ai.MidRange}/{ai.HighRange})";
                 return false;
             }
             if (ai.LowRange > ai.MidRange || ai.MidRange > ai.HighRange)

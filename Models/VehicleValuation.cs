@@ -8,7 +8,7 @@ namespace Valuation.Api.Models
         public decimal? MidRange { get; set; }
         public decimal? HighRange { get; set; }
 
-        // (Optional) Raw ChatGPT text if you want to inspect it
+        // (Optional) Raw AI answer if you want to inspect it
         public string? RawResponse { get; set; }
 
         // The listings behind the range, and when they were read. Null on older ranges.
