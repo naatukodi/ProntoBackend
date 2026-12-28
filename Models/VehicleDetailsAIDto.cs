@@ -9,6 +9,7 @@ namespace Valuation.Api.Models
     /// </summary>
     public class VehicleDetailsAIDto
     {
+        /// <summary>The vehicle type in words, e.g. "car, SUV or van".</summary>
         public string? Segment { get; set; }
         public string? ClassOfVehicle { get; set; }
         public string? BodyType { get; set; }
@@ -81,13 +82,18 @@ namespace Valuation.Api.Models
         public decimal? MidRange { get; set; }
         public decimal? HighRange { get; set; }
 
-        /// <summary>How the range was reached. Null on ranges from before listing search.</summary>
+        /// <summary>How the range was reached, or why there is none. Null on ranges from before listing search.</summary>
         public string? Rationale { get; set; }
 
         /// <summary>The listings the range was built from. Null on ranges from before listing search.</summary>
         public List<ValuationComparable>? Comparables { get; set; }
 
-        /// <summary>When the listings were read. Asking prices move, so a range is only as current as this.</summary>
+        /// <summary>When the listings were read. Asking prices move, so a range is only as current as this.
+        /// Also set when nothing was found, which tells that apart from a search that never ran.</summary>
         public DateTime? GeneratedAt { get; set; }
+
+        /// <summary>A fingerprint of the details behind a search that gave no range, so the same
+        /// search is not paid for again each time a page opens.</summary>
+        public string? DetailsHash { get; set; }
     }
 }

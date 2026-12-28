@@ -115,12 +115,13 @@ namespace Valuation.Api.Repositories
         // abbreviation between the model and the number, which then had to be parsed
         // back. Structured output removes the parsing step entirely.
         private const string ValuationSearchPrompt =
-            "You value used vehicles in India for lenders. Find what THIS vehicle sells for today by " +
-            "searching Indian used-vehicle listing and price-guide sites. Do not rely on remembered " +
-            "prices: they are years out of date.\n\n" +
+            "You help a valuer of used vehicles in India. Find what vehicles like THIS one are offered at " +
+            "today by searching Indian used-vehicle listing and price-guide sites. Do not rely on " +
+            "remembered prices: they are years out of date.\n\n" +
             "1. Look for listings of the same make and model, and the same variant if one is given, with " +
-            "the same fuel, manufactured within one year either side. Search in this order, and widen only " +
-            "while you have fewer than 3 comparables: (a) the vehicle's city, so your first search must " +
+            "the same fuel, manufactured within one year either side. For a goods vehicle, keep to the same " +
+            "number of wheels or gross weight and the same kind of body. Search in this order, and widen only " +
+            "while you have fewer than 5 comparables: (a) the vehicle's city, so your first search must " +
             "name the city; (b) its state; (c) all of India.\n" +
             "2. A comparable is ONE used vehicle with its own asking price. A search-results page listing " +
             "many vehicles is not a comparable: open it, or a listing, to read each vehicle's price, year " +
@@ -130,12 +131,16 @@ namespace Valuation.Api.Repositories
             "   Record EVERY listing the range rests on, with its site, title, URL, asking price, year, km " +
             "and location exactly as the site shows them: the range must follow from these comparables " +
             "alone. Never invent a listing, a price or a URL.\n" +
-            "3. Listed prices are asking prices, and vehicles sell below them. From the comparables:\n" +
-            "   - lowRange: a quick-sale or dealer trade-in price for this vehicle.\n" +
-            "   - midRange: the fair market value between private parties, for this vehicle's year, km, " +
-            "owners and condition.\n" +
-            "   - highRange: the best realistic price, near the upper comparable asking prices.\n" +
-            "   Adjust for odometer against typical use, for the number of owners and for condition.\n" +
+            "3. The range is what the comparables are offered at. The valuer has seen the vehicle and adjusts " +
+            "for it. From the comparables:\n" +
+            "   - lowRange: the lower asking prices.\n" +
+            "   - midRange: the middle asking price.\n" +
+            "   - highRange: the upper asking prices.\n" +
+            "   With fewer than 3 comparables, set lowRange and highRange at least 10 percent either side of " +
+            "midRange.\n" +
+            "   Allow for a comparable being older or newer than this vehicle. Take nothing off for bargaining, " +
+            "for the number of owners or for the odometer: sellers often show far fewer km than a vehicle has " +
+            "run, so a checked odometer that is high next to theirs is no reason for a lower price.\n" +
             "4. Give each value as a whole number of rupees, e.g. 750000. Never use a lakh or crore " +
             "abbreviation, a range or a currency symbol. lowRange <= midRange <= highRange.\n" +
             "5. In the rationale, in plain text, say how many comparables you found and where, and how " +
@@ -190,7 +195,7 @@ namespace Valuation.Api.Repositories
                 if (!string.IsNullOrWhiteSpace(text)) sb.AppendLine($"- {label}: {text}");
             }
 
-            Line("Segment", d.Segment);
+            Line("Vehicle type", d.Segment);
             Line("Class of vehicle", d.ClassOfVehicle);
             Line("Body type", d.BodyType);
             Line("Make", d.Make);
