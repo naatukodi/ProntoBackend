@@ -1,51 +1,87 @@
-﻿using System.Net;
+﻿using System.Diagnostics;
+using System.Globalization;
+using System.Net;
+using System.Net.Http.Headers;
 using System.Text;
+using System.Text.Encodings.Web;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using Valuation.Api.Models;
 
 namespace Valuation.Api.Repositories
 {
-    public class ChatGptRepository : IChatGptRepository
+    /// <summary>
+    /// The backend's daily AI jobs, through OpenRouter (openrouter.ai): one account that reaches
+    /// every maker's models, so each job runs on the one that did it well for the least money.
+    /// </summary>
+    public class OpenRouterRepository : IOpenRouterRepository
     {
-        private readonly HttpClient _openAiClient;
-        private readonly string? _openAiApiKey;
-        private readonly ILogger<ChatGptRepository> _logger;
-        private const int MaxRetries = 5;
+        public const string HttpClientName = "OpenRouter";
 
-        // We now inject IConfiguration so we can read the keys from appsettings.json (or environment variables).
-        public ChatGptRepository(
+        /// <summary>A model, the companies allowed to run it, and whether to ask for half price first.</summary>
+        private sealed record JobModel(string Name, string[] Hosts, bool HalfPriceFirst = false);
+
+        // Picked on 2026-12-26 by running these same prompts over real cases on several makers'
+        // models. The cost is per case as measured then: about 4 cents for all five.
+        //
+        // Any of them can be changed without a release, for example with the settings
+        // OpenRouter__Identity__Model and OpenRouter__Identity__Hosts (comma separated). A new
+        // model without its own Hosts may run on any host that meets the privacy rules in SendAsync.
+        private static readonly Dictionary<AiJob, JobModel> Picks = new()
+        {
+            // 1.6 cents. 22 of 24 chassis numbers exact, the other two left blank rather than wrong.
+            [AiJob.Identity] = new("google/gemini-4-hydrogen", new[] { "google-vertex/global" }),
+
+            // 1 cent, or half that. Seldom names damage no other model sees, and that matters more
+            // than naming the most: the portal grades damage by counting the entries.
+            [AiJob.Condition] = new("openai/gpt-6.1-terra", new[] { "openai" }, HalfPriceFirst: true),
+
+            // 0.2 cents. Two runs over the same photos gave the same stamps 264 times out of 266.
+            [AiJob.Provenance] = new("meta/muse-ember-1.1", new[] { "google-vertex/global" }),
+
+            // 0.2 cents. All 24 missing wheels found, no false alarm on 53 complete vehicles.
+            [AiJob.Wheels] = new("openai/gpt-6.1-terra", new[] { "openai" }, HalfPriceFirst: true),
+
+            // 1.2 cents, most of it for the searches. Priced 18 of 20 vehicles, mostly in about 30 seconds.
+            [AiJob.Prices] = new("deepseek/deepseek-v4.1-flash-1214", new[] { "fireworks", "together", "deepinfra/fp8" })
+        };
+
+        private readonly HttpClient _client;
+        private readonly string? _apiKey;
+        private readonly Dictionary<AiJob, JobModel> _models;
+        private readonly ILogger<OpenRouterRepository> _logger;
+
+        public OpenRouterRepository(
             IHttpClientFactory httpClientFactory,
             IConfiguration configuration,
-            ILogger<ChatGptRepository> logger)
+            ILogger<OpenRouterRepository> logger)
         {
             _logger = logger;
-            _openAiClient = httpClientFactory.CreateClient("OpenAI");
+            _client = httpClientFactory.CreateClient(HttpClientName);
 
-            // The named client already carries the key as its Authorization header;
-            // this copy only exists so a missing key can be reported as "not
-            // configured" instead of coming back from OpenAI as a bare 401.
-            _openAiApiKey = configuration["OpenAI:ApiKey"];
+            // The named client already carries the key as its Authorization header; this copy
+            // only exists so a missing key is reported as "not configured", not as a bare 401.
+            _apiKey = configuration["OpenRouter:ApiKey"];
+
+            _models = Picks.ToDictionary(
+                p => p.Key,
+                p => FromSettings(configuration.GetSection($"OpenRouter:{p.Key}"), p.Value));
         }
 
-        private const string Model = "gpt-4o-mini";
+        private static JobModel FromSettings(IConfigurationSection settings, JobModel pick)
+        {
+            var name = settings["Model"]?.Trim();
+            var hosts = (settings["Hosts"] ?? "")
+                .Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
 
-        // The wheel check alone runs on a stronger model; see ReadMissingWheelsAsync on
-        // the interface for why. gpt-5-mini ignores "detail" and reads every photo near
-        // full resolution, which is what it takes to see a wheel that is not there.
-        private const string WheelModel = "gpt-5-mini";
+            return string.IsNullOrEmpty(name)
+                ? pick with { Hosts = hosts.Length > 0 ? hosts : pick.Hosts }
+                : pick with { Name = name, Hosts = hosts };
+        }
 
-        // gpt-5-mini reasons before it answers and the reasoning is billed against this
-        // cap. A cost ceiling, not a target: 10-photo wheel checks used at most about
-        // 1,000, and an answer cut off at the cap comes back empty, which loses the check.
-        private const int WheelCompletionCap = 8000;
-
-        // Valuations search listing sites, and that needs a different model from the
-        // photo reads. gpt-4o-mini and gpt-4.1-mini reject the search's domain filter
-        // outright. gpt-5-mini opens a listing and reads its price, year and km, where
-        // a lighter setting stopped at search-results pages with no year or price on
-        // them (tested on an Activa, a Swift and a Tata Ace, 2026-10-05).
-        private const string SearchModel = "gpt-5-mini";
+        /// <inheritdoc />
+        public string ModelFor(AiJob job) => _models[job].Name;
 
         /// <summary>
         /// The Indian used-vehicle listing and price-guide sites a valuation may search.
@@ -71,9 +107,6 @@ namespace Valuation.Api.Repositories
             "orangebookvalue.com"
         };
 
-        /// <inheritdoc />
-        public string ModelName => $"{Model}, wheels {WheelModel}";
-
         // The model used to price vehicles from memory, and its memory stops in late
         // 2023: it named no source because it had none. It now has to find comparable
         // listings first and work from their asking prices.
@@ -82,12 +115,13 @@ namespace Valuation.Api.Repositories
         // abbreviation between the model and the number, which then had to be parsed
         // back. Structured output removes the parsing step entirely.
         private const string ValuationSearchPrompt =
-            "You value used vehicles in India for lenders. Find what THIS vehicle sells for today by " +
-            "searching Indian used-vehicle listing and price-guide sites. Do not rely on remembered " +
-            "prices: they are years out of date.\n\n" +
+            "You help a valuer of used vehicles in India. Find what vehicles like THIS one are offered at " +
+            "today by searching Indian used-vehicle listing and price-guide sites. Do not rely on " +
+            "remembered prices: they are years out of date.\n\n" +
             "1. Look for listings of the same make and model, and the same variant if one is given, with " +
-            "the same fuel, manufactured within one year either side. Search in this order, and widen only " +
-            "while you have fewer than 3 comparables: (a) the vehicle's city, so your first search must " +
+            "the same fuel, manufactured within one year either side. For a goods vehicle, keep to the same " +
+            "number of wheels or gross weight and the same kind of body. Search in this order, and widen only " +
+            "while you have fewer than 5 comparables: (a) the vehicle's city, so your first search must " +
             "name the city; (b) its state; (c) all of India.\n" +
             "2. A comparable is ONE used vehicle with its own asking price. A search-results page listing " +
             "many vehicles is not a comparable: open it, or a listing, to read each vehicle's price, year " +
@@ -97,12 +131,16 @@ namespace Valuation.Api.Repositories
             "   Record EVERY listing the range rests on, with its site, title, URL, asking price, year, km " +
             "and location exactly as the site shows them: the range must follow from these comparables " +
             "alone. Never invent a listing, a price or a URL.\n" +
-            "3. Listed prices are asking prices, and vehicles sell below them. From the comparables:\n" +
-            "   - lowRange: a quick-sale or dealer trade-in price for this vehicle.\n" +
-            "   - midRange: the fair market value between private parties, for this vehicle's year, km, " +
-            "owners and condition.\n" +
-            "   - highRange: the best realistic price, near the upper comparable asking prices.\n" +
-            "   Adjust for odometer against typical use, for the number of owners and for condition.\n" +
+            "3. The range is what the comparables are offered at. The valuer has seen the vehicle and adjusts " +
+            "for it. From the comparables:\n" +
+            "   - lowRange: the lower asking prices.\n" +
+            "   - midRange: the middle asking price.\n" +
+            "   - highRange: the upper asking prices.\n" +
+            "   With fewer than 3 comparables, set lowRange and highRange at least 10 percent either side of " +
+            "midRange.\n" +
+            "   Allow for a comparable being older or newer than this vehicle. Take nothing off for bargaining, " +
+            "for the number of owners or for the odometer: sellers often show far fewer km than a vehicle has " +
+            "run, so a checked odometer that is high next to theirs is no reason for a lower price.\n" +
             "4. Give each value as a whole number of rupees, e.g. 750000. Never use a lakh or crore " +
             "abbreviation, a range or a currency symbol. lowRange <= midRange <= highRange.\n" +
             "5. In the rationale, in plain text, say how many comparables you found and where, and how " +
@@ -110,15 +148,30 @@ namespace Valuation.Api.Repositories
             "If you find no comparable listing and no price guide for this vehicle, return nulls rather " +
             "than a guess.";
 
+        // While it searches, a model is not held to the answer schema: the first tries came back
+        // as notes and tables. So the format is asked for in words as well, and JsonAnswer copes
+        // with what still arrives around the JSON.
+        private const string AnswerFormat =
+            "\n\nYour final message must be ONE JSON object and nothing else: no words before or after it, no markdown, " +
+            "no table. Numbers are plain digits, without commas, units or currency signs. Use null where a value is " +
+            "not known. Exactly these fields:\n";
+
+        private const string ComparablesFormat =
+            "\"comparables\": [{\"site\": \"text\", \"title\": \"text or null\", " +
+            "\"url\": \"text or null\", \"price\": number or null, \"year\": number or null, \"km\": number or null, " +
+            "\"location\": \"text or null\"}]}";
+
         public async Task<VehicleValuationAi?> GetVehicleValuationAsync(
             VehicleDetailsAIDto d, CancellationToken ct = default)
         {
-            var raw = await SearchListingsAsync("valuation", ValuationSearchPrompt,
-                BuildValuationInput(d), d.City, "vehicle_valuation", ValuationSchema(), ct);
-            if (string.IsNullOrWhiteSpace(raw)) return null;
+            var raw = await SearchListingsAsync(
+                ValuationSearchPrompt + AnswerFormat +
+                "{\"lowRange\": number or null, \"midRange\": number or null, \"highRange\": number or null, " +
+                "\"rationale\": \"text\", " + ComparablesFormat,
+                BuildValuationInput(d), "vehicle_valuation", ValuationSchema(), "midRange", ct);
+            if (raw is null) return null;
 
-            var parsed = JsonSerializer.Deserialize<VehicleValuationAi>(
-                raw, new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+            var parsed = JsonSerializer.Deserialize<VehicleValuationAi>(raw, AnyCase);
             if (parsed is null) return null;
 
             parsed.Rationale = StripCitations(parsed.Rationale);
@@ -142,7 +195,7 @@ namespace Valuation.Api.Repositories
                 if (!string.IsNullOrWhiteSpace(text)) sb.AppendLine($"- {label}: {text}");
             }
 
-            Line("Segment", d.Segment);
+            Line("Vehicle type", d.Segment);
             Line("Class of vehicle", d.ClassOfVehicle);
             Line("Body type", d.BodyType);
             Line("Make", d.Make);
@@ -164,86 +217,102 @@ namespace Valuation.Api.Repositories
         }
 
         /// <summary>
-        /// One Responses API call with the listing search switched on, returning the
-        /// structured answer's text. The search runs several requests on OpenAI's side, so
-        /// this takes 15–70 seconds where a plain completion took 2–4.
+        /// One request with the listing search switched on, returning the JSON answer or null.
+        /// The model searches several times before it answers, so this takes 15–80 seconds.
         /// </summary>
+        /// <param name="field">A field only the real answer has, to tell it from other JSON.</param>
         private async Task<string?> SearchListingsAsync(
-            string purpose, string instructions, string input, string? city,
-            string schemaName, object schema, CancellationToken ct)
+            string instructions, string input, string schemaName, object schema, string field,
+            CancellationToken ct)
         {
-            if (string.IsNullOrWhiteSpace(_openAiApiKey))
-                throw new InvalidOperationException(
-                    "OpenAI is not configured. Set `OpenAI:ApiKey` in appsettings.Development.json " +
-                    "or the `OpenAI__ApiKey` environment variable.");
-
-            var payload = new
+            using var reply = await SendAsync(AiJob.Prices, "v1/responses", new Dictionary<string, object>
             {
-                model = SearchModel,
-                input = new object[]
+                // A lighter setting stops at search-results pages with no year or price on them.
+                ["reasoning"] = new { effort = "medium" },
+                ["input"] = new object[]
                 {
                     new { role = "system", content = instructions },
                     new { role = "user", content = input }
                 },
-                tools = new[] { ListingSearchTool(city) },
-                // Every search and every page opened is billed, and a scooter took 19 of them
-                // and 110 seconds when left alone. Good answers in testing used 3 to 10.
-                max_tool_calls = 8,
-                // A cost ceiling, not a target: the test vehicles used about 5,000.
-                max_output_tokens = 25000,
-                text = new
+                // Every search is billed, 0.1 cent each, so their number is capped.
+                ["tools"] = new[]
+                {
+                    new
+                    {
+                        type = "openrouter:web_search",
+                        parameters = new { engine = "parallel", mode = "fast", allowed_domains = ListingSites, max_uses = MaxSearches }
+                    }
+                },
+                ["max_tool_calls"] = MaxSearches,
+                // A cost ceiling, not a target: the test vehicles used at most about 8,000.
+                ["max_output_tokens"] = 25000,
+                ["text"] = new
                 {
                     format = new { type = "json_schema", name = schemaName, strict = true, schema }
                 }
-            };
+            }, ct);
 
-            using var body = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
-            var resp = await _openAiClient.PostAsync("/v1/responses", body, ct);
-            var raw = await resp.Content.ReadAsStringAsync(ct);
-            if (!resp.IsSuccessStatusCode)
-                throw new HttpRequestException($"OpenAI returned {(int)resp.StatusCode}: {raw}", null, resp.StatusCode);
-
-            using var doc = JsonDocument.Parse(raw);
-            var root = doc.RootElement;
-            var status = root.TryGetProperty("status", out var s) ? s.GetString() : null;
-
+            var root = reply.RootElement;
             string? text = null;
-            var searches = 0;
-            foreach (var item in root.GetProperty("output").EnumerateArray())
-            {
-                var type = item.GetProperty("type").GetString();
-                if (type == "web_search_call")
-                    searches++;
-                else if (type == "message")
-                    foreach (var part in item.GetProperty("content").EnumerateArray())
-                        if (part.GetProperty("type").GetString() == "output_text")
-                            text = part.GetProperty("text").GetString();
-            }
-
-            if (root.TryGetProperty("usage", out var usage))
-                _logger.LogInformation(
-                    "Listing search [{Purpose}]: status={Status} searches={Searches} input={Input} output={Output}",
-                    purpose, status, searches,
-                    usage.GetProperty("input_tokens").GetInt32(),
-                    usage.GetProperty("output_tokens").GetInt32());
+            foreach (var item in Items(root, "output").Where(i => Text(i, "type") == "message"))
+                foreach (var part in Items(item, "content").Where(p => Text(p, "type") == "output_text"))
+                    text = Text(part, "text");
 
             // An incomplete answer is JSON cut off part-way, not a short answer.
-            return status == "completed" ? text : null;
+            var answer = Text(root, "status") == "completed" && text is not null ? JsonAnswer(text, field) : null;
+            if (answer is null)
+                _logger.LogWarning("AI {Job}: no usable answer (status {Status}): {Text}",
+                    AiJob.Prices, Text(root, "status"), Shorten(text));
+            return answer;
         }
 
-        private static object ListingSearchTool(string? city)
+        private const int MaxSearches = 8;
+
+        /// <summary>
+        /// The JSON answer inside a search reply, or null: it can come after notes, in a code
+        /// block, or with a table behind it. Its numbers are put right on the way.
+        /// </summary>
+        public static string? JsonAnswer(string text, string field)
         {
-            var location = new Dictionary<string, string> { ["type"] = "approximate", ["country"] = "IN" };
-            if (!string.IsNullOrWhiteSpace(city) && city.Length <= 40)
-                location["city"] = city.Trim();
-
-            return new
+            for (var at = text.IndexOf('{'); at >= 0; at = text.IndexOf('{', at + 1))
             {
-                type = "web_search",
-                filters = new { allowed_domains = ListingSites },
-                user_location = location
-            };
+                try
+                {
+                    var reader = new Utf8JsonReader(Encoding.UTF8.GetBytes(text[at..]),
+                        new JsonReaderOptions { AllowTrailingCommas = true, CommentHandling = JsonCommentHandling.Skip });
+                    if (JsonNode.Parse(ref reader) is not JsonObject answer || !answer.ContainsKey(field)) continue;
+
+                    foreach (var range in new[] { "lowRange", "midRange", "highRange" }) WholeNumber(answer, range);
+                    foreach (var c in (answer["comparables"] as JsonArray)?.OfType<JsonObject>() ?? Enumerable.Empty<JsonObject>())
+                        foreach (var number in new[] { "price", "year", "km" }) WholeNumber(c, number);
+                    return answer.ToJsonString();
+                }
+                catch (Exception ex) when (ex is JsonException or ArgumentException)
+                {
+                    // Not JSON from here, or a field given twice: try the next brace.
+                }
+            }
+            return null;
         }
+
+        /// <summary>
+        /// "6,41,277 km" becomes 641277 and 750000.0 becomes 750000. Anything else in words
+        /// becomes null: "7.5 lakh" read as 7.5 would be a wrong price, not a rough one.
+        /// </summary>
+        private static void WholeNumber(JsonObject o, string field)
+        {
+            if (o[field] is not { } value) return;
+            var digits = value.GetValueKind() == JsonValueKind.Number
+                ? value.ToJsonString()
+                : AmountInText.Match(value.ToString()).Groups[1].Value.Replace(",", "");
+            o[field] = decimal.TryParse(digits, NumberStyles.Float, CultureInfo.InvariantCulture, out var number)
+                       && Math.Abs(number) <= int.MaxValue
+                ? JsonValue.Create((long)Math.Round(number))
+                : null;
+        }
+
+        private static readonly Regex AmountInText =
+            new(@"^\s*(?:₹|rs\.?|inr)?\s*(\d[\d,]*(?:\.\d+)?)\s*(?:km|kms|/-)?\s*$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
         /// <summary>
         /// Keeps only comparables a reviewer can check: priced, and linking to one of the
@@ -271,19 +340,7 @@ namespace Valuation.Api.Repositories
                             @"\[([^\]]*)\]\([^)]*\)", "$1").Trim();
 
         /// <summary>
-        /// How long to wait before trying the reader again.
-        ///
-        /// Honours the server's own Retry-After where it sends one, otherwise backs off
-        /// 2s, 5s. Capped so a stuck reader cannot hold a QC page open indefinitely.
-        /// </summary>
-        private static TimeSpan RetryDelay(int attempt, TimeSpan? retryAfter)
-        {
-            if (retryAfter is { TotalSeconds: > 0 and <= 30 }) return retryAfter.Value;
-            return TimeSpan.FromSeconds(attempt == 1 ? 2 : 5);
-        }
-
-        /// <summary>
-        /// Strict-mode schema for the valuation. Same rules as VisionSchema: every
+        /// Strict-mode schema for the valuation. Same rules as IdentitySchema: every
         /// property listed in `required`, `additionalProperties` false, and nullables
         /// typed ["number","null"] rather than being left out.
         /// </summary>
@@ -373,16 +430,16 @@ namespace Valuation.Api.Repositories
                 }
             };
 
-            // Searching takes 15–70 seconds. The ceiling sits under the portal's own wait
+            // Searching takes 15–80 seconds. The ceiling sits under the portal's own wait
             // so the page hears a timeout from here rather than abandoning the request.
             using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(110));
 
-            var raw = await SearchListingsAsync("market value", MarketValueSearchPrompt, userPrompt,
-                d.Location, "market_value", schema, cts.Token);
-            if (string.IsNullOrWhiteSpace(raw)) return string.Empty;
+            var raw = await SearchListingsAsync(
+                MarketValueSearchPrompt + AnswerFormat + "{\"summary\": \"text\", " + ComparablesFormat,
+                userPrompt, "market_value", schema, "summary", cts.Token);
+            if (raw is null) return string.Empty;
 
-            var parsed = JsonSerializer.Deserialize<MarketValueAi>(
-                raw, new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+            var parsed = JsonSerializer.Deserialize<MarketValueAi>(raw, AnyCase);
             if (parsed is null) return string.Empty;
 
             // The page shows this verbatim with line breaks kept, so the listings go
@@ -408,63 +465,57 @@ namespace Valuation.Api.Repositories
         }
 
         /// <summary>
-        /// PASS 1 — identity and provenance. See IChatGptRepository.
+        /// PASS 1 — identity. See IOpenRouterRepository.
         /// </summary>
         public Task<QcAiVisionResult?> ReadInspectionPhotosAsync(
             IReadOnlyDictionary<string, string> photos,
             IReadOnlySet<string> closeUpKeys,
             CancellationToken ct = default,
             bool odometerInHours = false) =>
-            ReadPhotosAsync("identity", Model, BuildIdentityPrompt(photos.Keys, odometerInHours),
+            ReadPhotosAsync(AiJob.Identity, BuildIdentityPrompt(photos.Keys, odometerInHours),
                             "qc_photo_reading", IdentitySchema(), photos, closeUpKeys, ct);
 
         /// <summary>
         /// PASS 2 — condition, damage, missing parts, tyres, engine bay.
-        /// See IChatGptRepository for why this is a second request and not more prompt.
+        /// See IOpenRouterRepository for why this is a second request and not more prompt.
         /// </summary>
         public Task<QcAiVisionResult?> ReadVehicleConditionAsync(
             IReadOnlyDictionary<string, string> photos,
             IReadOnlySet<string> closeUpKeys,
             CancellationToken ct = default) =>
-            ReadPhotosAsync("condition", Model, BuildConditionPrompt(photos.Keys),
+            ReadPhotosAsync(AiJob.Condition, BuildConditionPrompt(photos.Keys),
                             "qc_condition_reading", ConditionSchema(), photos, closeUpKeys, ct);
 
         /// <summary>
         /// PASS 3 — photo provenance: the place, coordinates and capture time printed
-        /// into each image by the camera app. See IChatGptRepository.
+        /// into each image by the camera app. See IOpenRouterRepository.
         /// </summary>
         public Task<QcAiVisionResult?> ReadPhotoProvenanceAsync(
             IReadOnlyDictionary<string, string> photos,
             CancellationToken ct = default) =>
-            ReadPhotosAsync("provenance", Model, BuildProvenancePrompt(photos.Keys),
-                            "qc_photo_provenance", ProvenanceSchema(), photos,
-                            new HashSet<string>(StringComparer.OrdinalIgnoreCase), ct);
+            ReadPhotosAsync(AiJob.Provenance, BuildProvenancePrompt(photos.Keys),
+                            "qc_photo_provenance", ProvenanceSchema(), photos, NoCloseUps, ct);
 
         /// <summary>
         /// The wheel check: wheels and tyres the photos show to be missing. See
-        /// IChatGptRepository. No photo is asked for at high detail because this model
-        /// ignores the setting.
+        /// IOpenRouterRepository. Every photo goes at low detail: on 33 real cases and 24
+        /// missing wheels, high detail found nothing more and cost six times as much.
         /// </summary>
         public Task<QcAiVisionResult?> ReadMissingWheelsAsync(
             IReadOnlyDictionary<string, string> photos,
             CancellationToken ct = default) =>
-            ReadPhotosAsync("wheels", WheelModel, BuildWheelsPrompt(photos.Keys),
-                            "qc_missing_wheels", WheelsSchema(), photos,
-                            new HashSet<string>(StringComparer.OrdinalIgnoreCase), ct);
+            ReadPhotosAsync(AiJob.Wheels, BuildWheelsPrompt(photos.Keys),
+                            "qc_missing_wheels", WheelsSchema(), photos, NoCloseUps, ct);
 
-        /// <summary>
-        /// Shared transport for every photo read: labels each image, applies the per-photo
-        /// detail map, and carries the retry rules. Only the model, the prompt and the
-        /// schema differ.
-        /// </summary>
+        private static readonly IReadOnlySet<string> NoCloseUps = new HashSet<string>();
+
+        /// <summary>One photo job: its question, then every photo under its own label.</summary>
         private async Task<QcAiVisionResult?> ReadPhotosAsync(
-            string pass, string model, string prompt, string schemaName, object schema,
+            AiJob job, string prompt, string schemaName, object schema,
             IReadOnlyDictionary<string, string> photos,
             IReadOnlySet<string> closeUpKeys,
             CancellationToken ct)
         {
-            if (string.IsNullOrWhiteSpace(_openAiApiKey))
-                throw new InvalidOperationException("OpenAI API key is not configured.");
             if (photos.Count == 0)
                 return null;
 
@@ -473,7 +524,7 @@ namespace Valuation.Api.Repositories
                 new { type = "text", text = prompt }
             };
 
-            foreach (var (key, url) in photos)
+            foreach (var (key, image) in photos)
             {
                 // Label each image so the model can attribute stamps to the right slot;
                 // the API sends images in order but gives them no names of their own.
@@ -481,129 +532,196 @@ namespace Valuation.Api.Repositories
                 content.Add(new
                 {
                     type = "image_url",
-                    image_url = new
-                    {
-                        url,
-                        // "high" tiles the image and costs proportionally more, so it is
-                        // spent only where fine characters must be read. Everything else
-                        // is needed for the stamp and overall lighting, which survive
-                        // "low" — that keeps cost flat as the photo count grows.
-                        detail = closeUpKeys.Contains(key) ? "high" : "low"
-                    }
+                    // "high" costs more, so it is spent only where fine characters or fine
+                    // damage must be seen. Stamps and wheels survive "low".
+                    image_url = new { url = image, detail = closeUpKeys.Contains(key) ? "high" : "low" }
                 });
             }
 
-            var messages = new[] { new { role = "user", content } };
-            var responseFormat = new
+            using var reply = await SendAsync(job, "v1/chat/completions", new Dictionary<string, object>
             {
-                type = "json_schema",
-                json_schema = new
+                ["messages"] = new[] { new { role = "user", content } },
+                ["response_format"] = new
                 {
-                    name = schemaName,
-                    strict = true,
-                    schema
-                }
+                    type = "json_schema",
+                    json_schema = new { name = schemaName, strict = true, schema }
+                },
+                ["reasoning"] = new { effort = "low" },
+                // A cost ceiling, not a target: the longest answer in testing used about 3,200.
+                ["max_tokens"] = 16000
+            }, ct);
+
+            var choice = Items(reply.RootElement, "choices").FirstOrDefault();
+            var finish = Text(choice, "finish_reason");
+            var text = choice.ValueKind == JsonValueKind.Object && choice.TryGetProperty("message", out var message)
+                ? Text(message, "content") : null;
+
+            // An answer cut off at the ceiling is JSON broken part-way, not a short answer.
+            if (string.IsNullOrWhiteSpace(text) || finish is "length" or "content_filter")
+            {
+                _logger.LogWarning("AI {Job}: no usable answer (finished with {Finish})", job, finish);
+                return null;
+            }
+
+            return JsonSerializer.Deserialize<QcAiVisionResult>(text, AnyCase);
+        }
+
+        // One try, one half-price try, and all tries together. The last stays under the 230
+        // seconds after which Azure ends a page's request, so the page still hears the reason.
+        private static readonly TimeSpan TryLimit = TimeSpan.FromSeconds(120);
+        private static readonly TimeSpan HalfPriceLimit = TimeSpan.FromSeconds(60);
+        private static readonly TimeSpan TotalLimit = TimeSpan.FromSeconds(210);
+        private const int MaxAttempts = 4;
+
+        /// <summary>
+        /// Sends one request and returns the reply. A refusal that is only for the moment (too
+        /// many requests, a host down or too slow) is tried again; anything else throws, with
+        /// its status, and OpenRouter's own words for the log.
+        /// </summary>
+        private async Task<JsonDocument> SendAsync(
+            AiJob job, string path, Dictionary<string, object> request, CancellationToken ct)
+        {
+            if (string.IsNullOrWhiteSpace(_apiKey))
+                throw new InvalidOperationException(
+                    "OpenRouter is not configured. Set `OpenRouter:ApiKey` in appsettings.Development.json " +
+                    "or the `OpenRouter__ApiKey` environment variable.");
+
+            var model = _models[job];
+
+            // These are customers' vehicles: only hosts that neither train on what they are sent
+            // nor keep it. require_parameters skips a host that would ignore the answer format.
+            var hosts = new Dictionary<string, object>
+            {
+                ["data_collection"] = "deny",
+                ["zdr"] = true,
+                ["require_parameters"] = true
             };
+            if (model.Hosts.Length > 0) hosts["only"] = model.Hosts;
 
-            // A reasoning model rejects temperature and max_tokens outright.
-            object payload = model == WheelModel
-                ? new
-                {
-                    model,
-                    reasoning_effort = "low",
-                    max_completion_tokens = WheelCompletionCap,
-                    messages,
-                    response_format = responseFormat
-                }
-                : new
-                {
-                    model,
-                    temperature = 0,      // transcription, not creativity
-                    max_tokens = 2000,
-                    messages,
-                    response_format = responseFormat
-                };
+            request["model"] = model.Name;
+            request["provider"] = hosts;
 
-            var json = JsonSerializer.Serialize(payload);
-
-            // A rate limit or a slow image fetch is a moment's delay, not a verdict.
-            // Without this a burst of cases left reviewers looking at "Photo reading
-            // failed" on a case that would have read perfectly a few seconds later.
-            // A 400 is not retried: a dead or unreachable image will still be dead.
-            const int MaxAttempts = 3;
-            HttpResponseMessage? resp = null;
-            string raw = "";
-
+            var sinceStart = Stopwatch.StartNew();
             for (var attempt = 1; ; attempt++)
             {
-                using var body = new StringContent(json, Encoding.UTF8, "application/json");
-                using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                linked.CancelAfter(TimeSpan.FromSeconds(120));   // 20 images is not a fast call
+                // Half price is for work the host fits in when it has room. It is asked for once,
+                // and whatever goes wrong there, the next try pays the normal price.
+                var halfPrice = model.HalfPriceFirst && attempt == 1;
+                if (halfPrice) request["service_tier"] = "flex";
+                else request.Remove("service_tier");
 
+                using var body = new ByteArrayContent(JsonSerializer.SerializeToUtf8Bytes(request, AsIs));
+                body.Headers.ContentType = new MediaTypeHeaderValue("application/json");
+
+                var limit = halfPrice ? HalfPriceLimit : TryLimit;
+                var left = TotalLimit - sinceStart.Elapsed;
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                timeout.CancelAfter(limit < left ? limit : left);
+
+                var sinceSent = Stopwatch.StartNew();
+                TimeSpan? askedToWait = null;
                 try
                 {
-                    resp?.Dispose();
-                    resp = await _openAiClient.PostAsync("/v1/chat/completions", body, linked.Token);
-                    raw = await resp.Content.ReadAsStringAsync(linked.Token);
+                    using var response = await _client.PostAsync(path, body, timeout.Token);
+                    askedToWait = AskedToWait(response.Headers);
+                    var reply = Answer(job, response.StatusCode, await response.Content.ReadAsStringAsync(timeout.Token));
+                    LogCost(job, model, reply.RootElement, sinceSent.Elapsed);
+                    return reply;
                 }
-                catch (Exception ex) when (attempt < MaxAttempts
-                                        && ex is TaskCanceledException or HttpRequestException
-                                        && !ct.IsCancellationRequested)
+                catch (Exception ex) when (attempt < MaxAttempts && !ct.IsCancellationRequested
+                                        && (halfPrice || OnlyForTheMoment(ex)))
                 {
-                    await Task.Delay(RetryDelay(attempt, null), ct);
-                    continue;
+                    var wait = askedToWait ?? TimeSpan.FromSeconds(attempt switch { 1 => 2, 2 => 5, _ => 10 });
+                    if (TotalLimit - sinceStart.Elapsed - wait < TimeSpan.FromSeconds(10)) throw;   // no time left for an answer
+
+                    _logger.LogWarning("AI {Job}: try {Attempt} failed after {Seconds:0.0} s, next one in {Wait:0} s: {Reason}",
+                        job, attempt, sinceSent.Elapsed.TotalSeconds, wait.TotalSeconds, ex.Message);
+                    await Task.Delay(wait, ct);
                 }
-
-                if (resp.IsSuccessStatusCode) break;
-
-                // A 400 is usually permanent, with one exception that matters here:
-                // OpenAI fetches each image itself, and when a blob is slow it returns
-                // 400 invalid_image_url saying it could not download in time. That is a
-                // transient storage hiccup and the same case reads perfectly moments
-                // later. The 404 form of the same error is permanent \u2014 the blob is gone,
-                // and it is dropped before the call rather than retried into.
-                var slowImage = resp.StatusCode == HttpStatusCode.BadRequest
-                             && raw.Contains("invalid_image_url", StringComparison.OrdinalIgnoreCase)
-                             && raw.Contains("before the timeout", StringComparison.OrdinalIgnoreCase);
-
-                var retryable = resp.StatusCode == HttpStatusCode.TooManyRequests
-                             || (int)resp.StatusCode >= 500
-                             || slowImage;
-                if (!retryable || attempt >= MaxAttempts)
-                    throw new HttpRequestException($"OpenAI returned {(int)resp.StatusCode}: {raw}", null, resp.StatusCode);
-
-                await Task.Delay(RetryDelay(attempt, resp.Headers.RetryAfter?.Delta), ct);
             }
-
-            using var doc = JsonDocument.Parse(raw);
-            var text = doc.RootElement
-                .GetProperty("choices")[0]
-                .GetProperty("message")
-                .GetProperty("content")
-                .GetString();
-
-            if (string.IsNullOrWhiteSpace(text)) return null;
-
-            var result = JsonSerializer.Deserialize<QcAiVisionResult>(text,
-                new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
-
-            // Token usage goes to the log, not to Observations. Observations is
-            // reviewer-facing text stored on the case and shown in the QC notes —
-            // an accounting line has no business there, and it was surfacing as
-            // "[usage] prompt=205150 …" on the QC page. Cost stays measurable.
-            if (result != null && doc.RootElement.TryGetProperty("usage", out var usage))
-            {
-                _logger.LogInformation(
-                    "QC photo read [{Pass}] {Model}: prompt={Prompt} completion={Completion} images={Images} highDetail={CloseUp}",
-                    pass, model,
-                    usage.GetProperty("prompt_tokens").GetInt32(),
-                    usage.GetProperty("completion_tokens").GetInt32(),
-                    photos.Count,
-                    closeUpKeys.Count(k => photos.ContainsKey(k)));
-            }
-
-            return result;
         }
+
+        /// <summary>The reply as JSON, or an exception carrying the status it was refused with.</summary>
+        private static JsonDocument Answer(AiJob job, HttpStatusCode status, string raw)
+        {
+            JsonDocument? reply = null;
+            try { reply = JsonDocument.Parse(raw); }
+            catch (JsonException) when (status != HttpStatusCode.OK) { /* an error page; the status says enough */ }
+
+            // A host that fails after it has started is reported inside a normal 200 reply.
+            var error = reply is null ? default : ErrorIn(reply.RootElement);
+            if (status == HttpStatusCode.OK && error.ValueKind != JsonValueKind.Object) return reply!;
+
+            var code = status != HttpStatusCode.OK ? (int)status
+                     : error.TryGetProperty("code", out var c) && c.ValueKind == JsonValueKind.Number && c.TryGetInt32(out var n) && n is >= 400 and <= 599 ? n
+                     : (int)HttpStatusCode.BadGateway;
+
+            // While requests run, OpenRouter holds back what they may cost at most, and answers
+            // 402 when a small balance is all held. That passes by itself, like a 429; an account
+            // that is really empty does not.
+            if (code == 402 && raw.Contains("openrouter_in_flight_budget", StringComparison.Ordinal)) code = 429;
+
+            reply?.Dispose();
+            throw new HttpRequestException($"OpenRouter answered {code} for {job}: {Shorten(raw)}", null, (HttpStatusCode)code);
+        }
+
+        private static JsonElement ErrorIn(JsonElement reply)
+        {
+            if (reply.ValueKind != JsonValueKind.Object) return default;
+            if (reply.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.Object) return error;
+            var choice = Items(reply, "choices").FirstOrDefault();
+            return choice.ValueKind == JsonValueKind.Object && choice.TryGetProperty("error", out error) ? error : default;
+        }
+
+        private static bool OnlyForTheMoment(Exception ex) => ex switch
+        {
+            HttpRequestException { StatusCode: null } => true,   // no connection
+            HttpRequestException { StatusCode: HttpStatusCode.RequestTimeout or HttpStatusCode.TooManyRequests } => true,
+            HttpRequestException { StatusCode: >= (HttpStatusCode)500 } => true,
+            OperationCanceledException or JsonException => true,   // too slow, or a reply broken off
+            _ => false
+        };
+
+        /// <summary>How long OpenRouter wants us to wait, when it says so and it is a minute at most.</summary>
+        private static TimeSpan? AskedToWait(HttpResponseHeaders headers)
+        {
+            var wait = headers.RetryAfter?.Delta;
+            if (wait is null && headers.TryGetValues("X-RateLimit-Reset", out var reset)
+                             && long.TryParse(reset.First(), out var milliseconds))
+                wait = DateTimeOffset.FromUnixTimeMilliseconds(milliseconds) - DateTimeOffset.UtcNow;
+            return wait is { TotalSeconds: > 0 and <= 60 } ? wait : null;
+        }
+
+        /// <summary>What a request cost goes to the log, never into anything a reviewer sees.</summary>
+        private void LogCost(AiJob job, JobModel model, JsonElement reply, TimeSpan took)
+        {
+            if (reply.ValueKind != JsonValueKind.Object || !reply.TryGetProperty("usage", out var usage)
+                || usage.ValueKind != JsonValueKind.Object) return;
+
+            double Number(string name) =>
+                usage.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number ? v.GetDouble() : 0;
+
+            _logger.LogInformation(
+                "AI {Job}: {Model} at {Host}, ${Cost:0.00000}, {Seconds:0.0} s, {Input} tokens in, {Output} out, tier {Tier}",
+                job, model.Name, Text(reply, "provider") ?? "-", Number("cost"), took.TotalSeconds,
+                Number("prompt_tokens") + Number("input_tokens"), Number("completion_tokens") + Number("output_tokens"),
+                Text(reply, "service_tier") ?? "-");
+        }
+
+        private static string? Text(JsonElement o, string name) =>
+            o.ValueKind == JsonValueKind.Object && o.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String
+                ? v.GetString() : null;
+
+        private static IEnumerable<JsonElement> Items(JsonElement o, string name) =>
+            o.ValueKind == JsonValueKind.Object && o.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Array
+                ? v.EnumerateArray() : Enumerable.Empty<JsonElement>();
+
+        private static string? Shorten(string? text) => text is { Length: > 600 } ? text[..600] + "..." : text;
+
+        private static readonly JsonSerializerOptions AnyCase = new() { PropertyNameCaseInsensitive = true };
+
+        // Photos travel as base64, where the default encoder would spell every "+" with six letters.
+        private static readonly JsonSerializerOptions AsIs = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
 
         private static string BuildIdentityPrompt(IEnumerable<string> photoKeys, bool odometerInHours = false)
         {
@@ -1016,6 +1134,5 @@ namespace Valuation.Api.Repositories
                 ["observations"] = new { type = "array", items = new { type = "string" } }
             }
         };
-
     }
 }

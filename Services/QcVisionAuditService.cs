@@ -62,20 +62,15 @@ namespace Valuation.Api.Services
     public class QcVisionAuditService : IQcVisionAuditService
     {
         private readonly CosmosClient _cosmos;
-        private readonly IChatGptRepository _ai;
+        private readonly IOpenRouterRepository _ai;
         private readonly string _dbId;
         private readonly string _containerId;
         private readonly ILogger<QcVisionAuditService> _logger;
-        private readonly int _minuteCeiling;
 
         /// <summary>
         /// Slots whose job is to carry CHARACTERS, in the order full detail is worth
-        /// spending on them. Pass 1 promotes as many of these as its budget allows.
-        ///
-        /// This is a priority list, not a membership test: which slots actually go at
-        /// high detail is decided per case by <see cref="PlanDetail"/>, because a fixed
-        /// list is what let a 21-photo case reach 339k prompt tokens against a 200k
-        /// limit. The order matters — the odometer and the chassis are what the checks
+        /// spending on them. Pass 1 sends the first few of these that a case has at full
+        /// detail. The order matters — the odometer and the chassis are what the checks
         /// turn on.
         /// </summary>
         private static readonly string[] IdentityDetailPriority =
@@ -123,10 +118,6 @@ namespace Valuation.Api.Services
         /// Slots with nothing on them for Pass 1 to read — no plate, no chassis, no dial.
         /// They still go to Pass 2 and to Pass 3, so every photo is still looked at; they
         /// are simply not paid for three times over.
-        ///
-        /// This is what makes the arithmetic work at 25 photos. With Pass 1 also sending
-        /// everything, the three passes cost 195,204 tokens against a 200,000/minute limit
-        /// with ZERO high detail — there would be no allocation left to cut.
         /// </summary>
         private static readonly HashSet<string> ConditionOnlySlots = new(StringComparer.OrdinalIgnoreCase)
         {
@@ -135,50 +126,15 @@ namespace Valuation.Api.Services
             "EngineBay", "DriverSideProfile", "PassengerSideProfile"
         };
 
-        // How the three requests are sized. gpt-4o-mini charges 2,833 tokens per image
-        // plus 5,667 per 512px tile at high detail; a 1600x1200 or 1280x960 photo is
-        // four tiles, which is what nearly every real inspection photo turns out to be.
-        // Measured against the API's own usage field on ten real requests, this predicts
-        // a request to within two tokens.
-        //
-        // What matters is the MINUTE, not the request. All three passes run back to back
-        // for one case, so TripleCeiling budgets the case as a whole and leaves 12.5%
-        // under the 200k/min limit — enough that one retried request's backoff landing
-        // in the same window does not breach it.
-        private const int LowPhotoTokens = 2844;    // 2,833 + the "[photo: Key]" label
-        private const int HighPhotoExtra = 22668;   // 4 tiles x 5,667
-        private const int PromptOverhead = 2500;    // prompt text, generously
-        private const int TripleCeiling = 180000;   // all three requests, against 200k/min
+        // How many photos a pass sends at full detail, which costs several times as much.
         private const int MaxIdentityHigh = 2;      // odometer + one chassis is what pays
         private const int MaxConditionHigh = 2;
 
-        // The wheel check runs on gpt-5-mini, which prices an image by its size and
-        // ignores "detail" altogether: 1,446 tokens at 1280x960, 2,286 at 1600x1200, and
-        // 3,692 at 2048x1536 and anything larger, where it stops growing. It is costed at
-        // that ceiling plus its reasoning, which is spent before the answer and counts
-        // against the minute like any other token. The allowance is per model, so it is
-        // paced in a window of its own and kept out of TripleCeiling.
-        private const int WheelPhotoTokens = 3700;  // gpt-5-mini's per-photo ceiling
-        private const int WheelReasoning = 8000;    // ChatGptRepository's completion cap
-
-        // The provider bills tokens per minute, not per request, so a big case can
-        // sit inside the limit request-by-request and still breach it as a whole.
-        // TripleCeiling above only decides how much full detail is affordable; it
-        // cannot shrink the low-detail floor, which grows with the photo count. A
-        // 40-photo case projects to roughly 258k however the detail is allocated.
-        //
-        // ASSUMPTION, stated because the provider does not publish it to us: the
-        // org allowance is 200,000 tokens/minute. Override it with
-        // OpenAI:TokensPerMinute when the real figure is known. We pace against a
-        // fraction of it so a retry landing in the same window cannot breach it.
-        private const int DefaultTokensPerMinute = 200_000;
-        private const double OperationalFraction = 0.85;
+        // One shared client for the reachability probe and the photo downloads below. Static
+        // because this service is scoped, and a new HttpClient per request exhausts sockets.
+        private static readonly HttpClient PhotoStore = new() { Timeout = TimeSpan.FromSeconds(30) };
 
         /// <summary>Two photos further apart than this are not the same inspection site.</summary>
-        // One shared client for the reachability probe below. Static because this
-        // service is scoped, and a new HttpClient per request exhausts sockets.
-        private static readonly HttpClient Probe = new() { Timeout = TimeSpan.FromSeconds(15) };
-
         private const double SameSiteMetres = 250;
 
         /// <summary>
@@ -196,7 +152,7 @@ namespace Valuation.Api.Services
         /// </summary>
         private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, Task<QcAiAuditDto>> InFlight = new();
 
-        public QcVisionAuditService(CosmosClient cosmos, IChatGptRepository ai, IConfiguration config,
+        public QcVisionAuditService(CosmosClient cosmos, IOpenRouterRepository ai, IConfiguration config,
                                    ILogger<QcVisionAuditService> logger)
         {
             _cosmos = cosmos;
@@ -204,9 +160,6 @@ namespace Valuation.Api.Services
             _logger = logger;
             _dbId = config["Cosmos:DatabaseId"] ?? "ValuationsDb";
             _containerId = config["Cosmos:ContainerId"] ?? "Valuations";
-            var tpm = int.TryParse(config["OpenAI:TokensPerMinute"], out var t) && t > 0
-                ? t : DefaultTokensPerMinute;
-            _minuteCeiling = (int)(tpm * OperationalFraction);
         }
 
         private Container Container => _cosmos.GetDatabase(_dbId).GetContainer(_containerId);
@@ -271,10 +224,8 @@ namespace Valuation.Api.Services
             var fingerprint = Fingerprint(photos);
             var stored = doc.QcAiAudit;
 
-            // OpenAI fetches each image by URL and refuses the entire request if any one
-            // of them 404s, so a single deleted blob used to cost the reviewer every
-            // verdict on the case. Unreachable photos are dropped here and named in the
-            // observations instead.
+            // A deleted photo is found here, before anything is paid for, and named in the
+            // observations: it must not cost the reviewer the verdicts of the others.
             var unreachable = new List<string>();
             var contentHashes = new Dictionary<string, string>(StringComparer.Ordinal);
             if (!force || true)
@@ -311,30 +262,75 @@ namespace Valuation.Api.Services
                 .ToDictionary(p => p.Key, p => p.Value, StringComparer.Ordinal);
             var provenancePhotos = distinct;
 
-            var (identityHigh, conditionHigh) =
-                PlanDetail(identityPhotos.Keys, conditionPhotos.Keys, provenancePhotos.Count);
-
-            // What this case is about to cost, before any of it is spent.
-            var projected = Project(identityPhotos.Count, identityHigh.Count)
-                          + Project(conditionPhotos.Count, conditionHigh.Count)
-                          + Project(provenancePhotos.Count, 0);
-
-            // One fingerprint per pass, over that pass's own photos. Swapping a damaged
-            // panel re-runs condition and provenance and leaves identity alone.
             // An hour-meter case is read with a different odometer instruction, so the
             // unit is part of what identity was read under: switching a case between km
-            // and hours re-reads it. A km case's fingerprint is unchanged, so no stored
-            // reading is thrown away by this.
+            // and hours re-reads it.
             var odoHours = doc.InspectionDetails?.OdometerInHours() == true;
-            var idPrint = odoHours
-                ? Fingerprint(identityPhotos, PromptVersion + "|odometer-hours")
-                : Fingerprint(identityPhotos);
-            var condPrint = Fingerprint(conditionPhotos);
-            var provPrint = Fingerprint(provenancePhotos);
 
-            var idRec = Reusable(stored?.Identity, idPrint, force);
-            var condRec = Reusable(stored?.Condition, condPrint, force);
-            var provRec = Reusable(stored?.Provenance, provPrint, force);
+            // One fingerprint per pass, over that pass's own photos, prompt and model. Swapping
+            // a damaged panel leaves identity alone, and so does giving another job a new model.
+            // The wheel check looks at the photos Pass 2 looks at, under a version of its own.
+            string IdPrint() => Fingerprint(AiJob.Identity, identityPhotos, odoHours ? PromptVersion + "|odometer-hours" : PromptVersion);
+            string CondPrint() => Fingerprint(AiJob.Condition, conditionPhotos, PromptVersion);
+            string ProvPrint() => Fingerprint(AiJob.Provenance, provenancePhotos, PromptVersion);
+            string WheelPrint() => Fingerprint(AiJob.Wheels, conditionPhotos, WheelsVersion);
+
+            QcAiPassRecord? idRec = null, condRec = null, provRec = null, wheelRec = null;
+            void FindReusable()
+            {
+                idRec = Reusable(stored?.Identity, IdPrint(), force);
+                condRec = Reusable(stored?.Condition, CondPrint(), force);
+                provRec = Reusable(stored?.Provenance, ProvPrint(), force);
+                wheelRec = Reusable(stored?.Wheels, WheelPrint(), force);
+            }
+            FindReusable();
+
+            // The photos the passes below will read, each downloaded once. One that will not
+            // open leaves its passes here, so the fingerprints cover only what is read and the
+            // next open of the case tries it again.
+            var needed = distinct
+                .Where(p => provRec == null
+                         || (idRec == null && identityPhotos.ContainsKey(p.Key))
+                         || ((condRec == null || wheelRec == null) && conditionPhotos.ContainsKey(p.Key)))
+                .ToDictionary(p => p.Key, p => p.Value, StringComparer.Ordinal);
+            var pictures = await AiPhotos.LoadAsync(PhotoStore, needed, ct);
+            if (needed.Count > 0 && pictures.Count == 0)
+            {
+                outp.Error = "None of this case's photos could be downloaded.";
+                return outp;
+            }
+            foreach (var key in needed.Keys.Where(k => !pictures.ContainsKey(k)))
+            {
+                unreachable.Add(key);
+                identityPhotos.Remove(key);
+                conditionPhotos.Remove(key);
+                provenancePhotos.Remove(key);
+            }
+
+            // A photo that never opens must not have the case read, and paid for, at every
+            // open: the readings stored last time were made without it too.
+            if (pictures.Count < needed.Count) FindReusable();
+
+            Dictionary<string, string> Pictures(Dictionary<string, string> pass) =>
+                pass.Keys.ToDictionary(k => k, k => pictures[k], StringComparer.Ordinal);
+
+            Task<(QcAiVisionResult?, string)> Pass(QcAiPassRecord? kept, Dictionary<string, string> pass,
+                Func<Dictionary<string, string>, Task<QcAiVisionResult?>> readAsync, string whatFailed) =>
+                kept != null || pass.Count == 0
+                    ? Task.FromResult((kept?.Reading, ""))
+                    : TryPassAsync(() => readAsync(Pictures(pass)), whatFailed);
+
+            // All of them at once, awaited at the merge: each is a request of its own, on its
+            // own model, and none depends on another's answer.
+            var conditionTask = Pass(condRec, conditionPhotos,
+                sent => _ai.ReadVehicleConditionAsync(sent, CloseUps(ConditionDetailPriority, sent, MaxConditionHigh), ct),
+                "Condition could not be judged from the photos");
+            var provenanceTask = Pass(provRec, provenancePhotos,
+                sent => _ai.ReadPhotoProvenanceAsync(sent, ct),
+                "Photo capture places and times could not be read");
+            var wheelsTask = Pass(wheelRec, conditionPhotos,
+                sent => _ai.ReadMissingWheelsAsync(sent, ct),
+                "Wheels could not be checked for missing ones");
 
             // Each pass owns its fields, so a pass that fails leaves the others' answers
             // untouched rather than blanking them. Identity is the exception that aborts:
@@ -345,8 +341,9 @@ namespace Valuation.Api.Services
             {
                 try
                 {
-                    await PaceAsync(Project(identityPhotos.Count, identityHigh.Count), ct);
-                    identity = await _ai.ReadInspectionPhotosAsync(identityPhotos, identityHigh, ct, odoHours);
+                    var sent = Pictures(identityPhotos);
+                    identity = await _ai.ReadInspectionPhotosAsync(
+                        sent, CloseUps(IdentityDetailPriority, sent, MaxIdentityHigh), ct, odoHours);
                 }
                 catch (Exception ex)
                 {
@@ -364,69 +361,8 @@ namespace Valuation.Api.Services
                 }
             }
 
-            // The wheel check looks at the photos Pass 2 looks at. It is versioned on its
-            // own, so adding it made old cases run it once without re-reading the rest.
-            var wheelPrint = Fingerprint(conditionPhotos, WheelsVersion);
-            var wheelRec = Reusable(stored?.Wheels, wheelPrint, force);
-
-            // Started now and awaited at the merge, so it runs alongside Passes 2 and 3:
-            // another model, another allowance, and neither depends on the other.
-            var wheelsTask = wheelRec != null || conditionPhotos.Count == 0
-                ? Task.FromResult<(QcAiVisionResult?, string)>((wheelRec?.Reading, ""))
-                : ReadWheelsAsync(conditionPhotos, ct);
-
-            var condition = condRec?.Reading;
-            var conditionNote = "";
-            if (condition == null && conditionPhotos.Count > 0)
-            {
-                await PaceAsync(Project(conditionPhotos.Count, conditionHigh.Count), ct);
-                (condition, conditionNote) = await TryPassAsync(
-                    () => _ai.ReadVehicleConditionAsync(conditionPhotos, conditionHigh, ct),
-                    "Condition could not be judged from the photos");
-            }
-
-            var provenance = provRec?.Reading;
-            var provenanceNote = "";
-            if (provenance == null && provenancePhotos.Count > 0)
-            {
-                // Pass 3 is the one that divides safely: every photo is read on its
-                // own terms, so a chunk is a smaller Pass 3 rather than a partial
-                // one. Identity and condition are never split - they compare photos
-                // against each other and would lose that if broken up.
-                var chunks = ChunkProvenance(provenancePhotos, projected > _minuteCeiling);
-                if (chunks.Count > 1)
-                    _logger.LogInformation(
-                        "QC read {Case}: projected {Projected} tokens over the {Ceiling} "
-                        + "operational ceiling, pass 3 split into {Chunks} chunks",
-                        valuationId, projected, _minuteCeiling, chunks.Count);
-
-                var notes = new List<string>();
-                foreach (var chunk in chunks)
-                {
-                    await PaceAsync(Project(chunk.Count, 0), ct);
-                    var (part, note) = await TryPassAsync(
-                        () => _ai.ReadPhotoProvenanceAsync(chunk, ct),
-                        "Photo capture places and times could not be read");
-                    if (part != null)
-                    {
-                        provenance ??= new QcAiVisionResult();
-                        provenance.PhotoStamps.AddRange(part.PhotoStamps ?? new List<QcAiPhotoStamp>());
-                        if (part.Observations is { Count: > 0 })
-                            provenance.Observations.AddRange(part.Observations);
-                    }
-                    else if (note.Length > 0) notes.Add(note);
-                }
-                // A chunk that failed costs its own photos their stamps, not the
-                // whole pass. Those photos then read as "no capture overlay", so the
-                // reviewer is told which ones were never actually looked at.
-                if (notes.Count > 0)
-                    provenanceNote = chunks.Count > 1
-                        ? $"{notes.Count} of {chunks.Count} provenance chunk(s) failed. "
-                          + "Photos in those chunks carry no capture place or time here "
-                          + "and were not checked."
-                        : notes[0];
-            }
-
+            var (condition, conditionNote) = await conditionTask;
+            var (provenance, provenanceNote) = await provenanceTask;
             var (wheels, wheelsNote) = await wheelsTask;
 
             var read = Merge(identity, condition, provenance, wheels);
@@ -449,7 +385,7 @@ namespace Valuation.Api.Services
                 // Named rather than swallowed: a check that "passed" on eighteen of twenty
                 // photos is a different statement from one that saw them all.
                 outp.Observations.Add(
-                    $"{unreachable.Count} photo(s) could not be downloaded and were not read: "
+                    $"{unreachable.Count} photo(s) could not be opened and were not read: "
                     + string.Join(", ", unreachable.Select(Pretty)) + ".");
             }
 
@@ -552,20 +488,18 @@ namespace Valuation.Api.Services
             if (!reused)
                 _logger.LogInformation(
                     "QC read {Case}: model={Model} promptVersion={Version} photos={Total} "
-                    + "distinct={Distinct} p1={P1} p2={P2} p3={P3} projected={Projected} "
-                    + "ceiling={Ceiling} identityOk={IdOk} conditionOk={CondOk} provenanceOk={ProvOk} "
-                    + "wheelsOk={WheelsOk} wheelsMissing={WheelsMissing}",
-                    valuationId, _ai.ModelName, PromptVersion, photos.Count, distinct.Count,
+                    + "distinct={Distinct} p1={P1} p2={P2} p3={P3} conditionOk={CondOk} "
+                    + "provenanceOk={ProvOk} wheelsOk={WheelsOk} wheelsMissing={WheelsMissing}",
+                    valuationId, Models, PromptVersion, photos.Count, distinct.Count,
                     identityPhotos.Count, conditionPhotos.Count, provenancePhotos.Count,
-                    projected, _minuteCeiling, identity != null, condition != null,
-                    provenance != null, wheels != null, read.WheelsMissing.Count);
+                    condition != null, provenance != null, wheels != null, read.WheelsMissing.Count);
 
             if (!reused)
                 await PersistAsync(doc, read!, fingerprint, outp.ReadAt!.Value, ct,
-                    Keep(idRec, identity, idPrint, outp.ReadAt!.Value),
-                    Keep(condRec, condition, condPrint, outp.ReadAt!.Value),
-                    Keep(provRec, provenance, provPrint, outp.ReadAt!.Value),
-                    Keep(wheelRec, wheels, wheelPrint, outp.ReadAt!.Value));
+                    Keep(idRec, identity, IdPrint(), outp.ReadAt!.Value),
+                    Keep(condRec, condition, CondPrint(), outp.ReadAt!.Value),
+                    Keep(provRec, provenance, ProvPrint(), outp.ReadAt!.Value),
+                    Keep(wheelRec, wheels, WheelPrint(), outp.ReadAt!.Value));
 
             return outp;
         }
@@ -590,7 +524,7 @@ namespace Valuation.Api.Services
                     Reading = reading,
                     PhotoFingerprint = fingerprint,
                     ReadAt = readAt,
-                    Model = _ai.ModelName,
+                    Model = Models,
                     PromptVersion = PromptVersion,
                     Identity = identity,
                     Condition = condition,
@@ -619,10 +553,15 @@ namespace Valuation.Api.Services
         private const string PromptVersion = "v9-three-pass";
 
         /// <summary>
-        /// The wheel check's own version, folded into its fingerprint only. Bump it when
-        /// its prompt, schema or model changes; the other passes are left alone.
+        /// The wheel check's own version, folded into its fingerprint only. Bump it when its
+        /// prompt or schema changes; the other passes are left alone.
         /// </summary>
-        private const string WheelsVersion = "w1-gpt-5-mini";
+        private const string WheelsVersion = "w1";
+
+        /// <summary>Which model reads what, for the log and the stored record.</summary>
+        private string Models => string.Join(", ",
+            new[] { AiJob.Identity, AiJob.Condition, AiJob.Provenance, AiJob.Wheels }
+                .Select(job => $"{job.ToString().ToLowerInvariant()} {_ai.ModelFor(job)}"));
 
         /// <summary>
         /// Photo keys whose blob cannot be fetched.
@@ -630,7 +569,7 @@ namespace Valuation.Api.Services
         /// A HEAD is enough to tell a deleted blob from a live one and costs a fraction of
         /// a download. Run in parallel with a small gate so a twenty-photo case adds about
         /// a second rather than twenty. A photo that merely times out here is left IN: the
-        /// reader gets its own, longer go at it, and dropping a slow-but-live photo would
+        /// download gets its own, longer go at it, and dropping a slow-but-live photo would
         /// lose evidence.
         /// </summary>
         private async Task<List<string>> UnreachablePhotosAsync(
@@ -650,11 +589,11 @@ namespace Valuation.Api.Services
                     using var req = new HttpRequestMessage(HttpMethod.Head, kv.Value);
                     using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                     cts.CancelAfter(TimeSpan.FromSeconds(10));
-                    using var resp = await Probe.SendAsync(req, cts.Token);
+                    using var resp = await PhotoStore.SendAsync(req, cts.Token);
 
                     // Only a definite "this is not there" removes a photo. A 5xx or a
-                    // timeout is the storage account having a moment, and the reader may
-                    // still fetch it perfectly.
+                    // timeout is the storage account having a moment, and the download
+                    // may still get it perfectly.
                     if (resp.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.Gone or HttpStatusCode.Forbidden)
                     {
                         dead.Add(kv.Key);
@@ -670,7 +609,7 @@ namespace Valuation.Api.Services
                 }
                 catch (Exception)
                 {
-                    // Unreachable from here does not mean unreachable from OpenAI.
+                    // No answer is not proof that the photo is gone.
                 }
                 finally { gate.Release(); }
             });
@@ -680,52 +619,11 @@ namespace Valuation.Api.Services
             return dead.OrderBy(k => k, StringComparer.Ordinal).ToList();
         }
 
-        /// <summary>
-        /// Chooses which photos are worth full detail, sized from the photos this case
-        /// actually has rather than from a fixed list.
-        ///
-        /// High detail costs about nine times low, so the number of high-detail photos
-        /// — not the number of photos — is what decides whether a case fits the token
-        /// limit. Both requests are budgeted together because Pass 2 follows Pass 1
-        /// inside the same minute.
-        /// </summary>
-        private static (HashSet<string> Identity, HashSet<string> Condition) PlanDetail(
-            IEnumerable<string> identityKeys, IEnumerable<string> conditionKeys, int provenanceCount)
+        /// <summary>The first few slots of a priority list that this case has.</summary>
+        private static HashSet<string> CloseUps(string[] priority, Dictionary<string, string> photos, int most)
         {
-            var all = identityKeys.ToHashSet(StringComparer.OrdinalIgnoreCase);
-            var cond = conditionKeys.ToHashSet(StringComparer.OrdinalIgnoreCase);
-
-            // Pass 3 is every photo at low detail and is not negotiable, so it comes off
-            // the top; what is left is what the other two can spend on detail.
-            var floor = (3 * PromptOverhead)
-                      + (all.Count * LowPhotoTokens)
-                      + (cond.Count * LowPhotoTokens)
-                      + (provenanceCount * LowPhotoTokens);
-            var affordable = Math.Max(0, (TripleCeiling - floor) / HighPhotoExtra);
-
-            // The units alternate between the two passes rather than identity draining
-            // the pool. Both have a measured need for full detail and neither is worth
-            // starving: the same plate read AP39UL1633 at low detail and AP39UL1499 at
-            // high, and the same twelve photos yielded "surface rust along lower edge"
-            // with two high-detail shots and "faded paint" with none.
-            int wantId = 0, wantCond = 0;
-            for (var spent = 0; spent < affordable; spent++)
-            {
-                if (spent % 2 == 0 && wantId < MaxIdentityHigh) wantId++;
-                else if (wantCond < MaxConditionHigh) wantCond++;
-                else if (wantId < MaxIdentityHigh) wantId++;
-                else break;
-            }
-
-            var identity = IdentityDetailPriority
-                .Where(all.Contains).Take(wantId)
-                .ToHashSet(StringComparer.OrdinalIgnoreCase);
-
-            var condition = ConditionDetailPriority
-                .Where(cond.Contains).Take(wantCond)
-                .ToHashSet(StringComparer.OrdinalIgnoreCase);
-
-            return (identity, condition);
+            var have = photos.Keys.ToHashSet(StringComparer.OrdinalIgnoreCase);
+            return priority.Where(have.Contains).Take(most).ToHashSet(StringComparer.OrdinalIgnoreCase);
         }
 
         /// <summary>
@@ -797,109 +695,6 @@ namespace Valuation.Api.Services
                 + string.Join("; ", groups) + ".");
         }
 
-
-        /// <summary>What one gpt-4o-mini request of this shape will cost, by the measured formula.</summary>
-        private static int Project(int photos, int highDetail) =>
-            PromptOverhead + (photos * LowPhotoTokens) + (highDetail * HighPhotoExtra);
-
-        /// <summary>What the wheel check will cost at most, on its own model.</summary>
-        private static int ProjectWheels(int photos) =>
-            PromptOverhead + (photos * WheelPhotoTokens) + WheelReasoning;
-
-        /// <summary>
-        /// The wheel check, paced in its own model's window. A failure becomes a note, as
-        /// for Passes 2 and 3, and Pass 2's own wheel mentions stand in for it.
-        /// </summary>
-        private async Task<(QcAiVisionResult?, string)> ReadWheelsAsync(
-            IReadOnlyDictionary<string, string> photos, CancellationToken ct)
-        {
-            await PaceAsync(WheelPaceGate, WheelSpent, ProjectWheels(photos.Count), ct);
-            return await TryPassAsync(() => _ai.ReadMissingWheelsAsync(photos, ct),
-                                      "Wheels could not be checked for missing ones");
-        }
-
-        /// <summary>
-        /// Splits Pass 3 only when the case as a whole is projected over the minute
-        /// ceiling. Chunks are sized to half the ceiling so two can never collide in
-        /// one window. No photo is dropped: every chunk is sent.
-        /// </summary>
-        private List<Dictionary<string, string>> ChunkProvenance(
-            Dictionary<string, string> photos, bool split)
-        {
-            if (!split || photos.Count == 0)
-                return new List<Dictionary<string, string>> { photos };
-
-            var per = Math.Max(4, ((_minuteCeiling / 2) - PromptOverhead) / LowPhotoTokens);
-            var chunks = new List<Dictionary<string, string>>();
-            var current = new Dictionary<string, string>(StringComparer.Ordinal);
-            foreach (var (k, v) in photos)
-            {
-                current[k] = v;
-                if (current.Count < per) continue;
-                chunks.Add(current);
-                current = new Dictionary<string, string>(StringComparer.Ordinal);
-            }
-            if (current.Count > 0) chunks.Add(current);
-            return chunks;
-        }
-
-        /// <summary>
-        /// Holds a call back until it fits inside the rolling minute, then books its
-        /// tokens. Process-wide, because the allowance belongs to the org and not to
-        /// one case: two cases reading at once share it.
-        ///
-        /// A single request larger than the whole ceiling is let through rather than
-        /// waited on forever - it cannot ever fit, and the repository's own 429 retry
-        /// is the right handler for it.
-        /// </summary>
-        private Task PaceAsync(int tokens, CancellationToken ct) => PaceAsync(PaceGate, Spent, tokens, ct);
-
-        /// <summary>
-        /// The same pacing in a window of its own, for a model with its own allowance. The
-        /// wheel check's model is paced against the same configured figure, because its
-        /// real allowance is not published to us either.
-        /// </summary>
-        private async Task PaceAsync(SemaphoreSlim gate, Queue<(DateTime At, int Tokens)> spent,
-                                     int tokens, CancellationToken ct)
-        {
-            await gate.WaitAsync(ct);
-            try
-            {
-                // A single request bigger than the whole ceiling can never fit inside a
-                // window, so waiting for one to roll cannot help it. Book it and go; the
-                // repository's own 429 retry is the right handler if the provider objects.
-                if (tokens >= _minuteCeiling)
-                {
-                    spent.Enqueue((DateTime.UtcNow, tokens));
-                    return;
-                }
-
-                while (true)
-                {
-                    var now = DateTime.UtcNow;
-                    while (spent.Count > 0 && (now - spent.Peek().At).TotalSeconds >= 60)
-                        spent.Dequeue();
-                    if (spent.Count == 0) break;
-                    var used = spent.Sum(s => s.Tokens);
-                    if (used + tokens <= _minuteCeiling) break;
-                    var wait = TimeSpan.FromSeconds(60) - (now - spent.Peek().At);
-                    if (wait <= TimeSpan.Zero) continue;
-                    _logger.LogInformation(
-                        "QC read pacing: {Used} tokens used this minute, {Want} wanted, "
-                        + "waiting {Seconds:F0}s for the window to roll",
-                        used, tokens, wait.TotalSeconds);
-                    await Task.Delay(wait, ct);
-                }
-                spent.Enqueue((DateTime.UtcNow, tokens));
-            }
-            finally { gate.Release(); }
-        }
-
-        private static readonly SemaphoreSlim PaceGate = new(1, 1);
-        private static readonly Queue<(DateTime At, int Tokens)> Spent = new();
-        private static readonly SemaphoreSlim WheelPaceGate = new(1, 1);
-        private static readonly Queue<(DateTime At, int Tokens)> WheelSpent = new();
-
         /// <summary>A pass record is reusable when it read the same photos and force is off.</summary>
         private static QcAiPassRecord? Reusable(QcAiPassRecord? rec, string fingerprint, bool force) =>
             !force && rec?.Reading != null && rec.Fingerprint == fingerprint ? rec : null;
@@ -940,16 +735,17 @@ namespace Valuation.Api.Services
         /// <summary>
         /// Turns an upstream failure into a line a reviewer can be shown.
         ///
-        /// The exception carries OpenAI's raw response body, and on an auth failure that
-        /// body quotes the key back with its opening and closing characters intact. A QC
-        /// screen gets screenshotted and pasted into chat, so the body belongs in the log
-        /// and only this belongs on the page. The status code is kept: it is the one part
-        /// that tells whoever gets called about it which knob to turn.
+        /// The exception carries the provider's raw response body, which can quote parts of the
+        /// key or the account back. A QC screen gets screenshotted and pasted into chat, so the
+        /// body belongs in the log and only this belongs on the page. The status code is kept:
+        /// it is the one part that tells whoever gets called about it which knob to turn.
         /// </summary>
         private static string Describe(Exception ex) => ex switch
         {
             HttpRequestException { StatusCode: HttpStatusCode.Unauthorized }
                 => "the photo reader rejected our credentials (401)",
+            HttpRequestException { StatusCode: HttpStatusCode.PaymentRequired }
+                => "the photo reader's account is out of credit (402)",
             HttpRequestException { StatusCode: HttpStatusCode.Forbidden }
                 => "the photo reader refused the request (403)",
             HttpRequestException { StatusCode: HttpStatusCode.TooManyRequests }
@@ -960,6 +756,10 @@ namespace Valuation.Api.Services
                 => $"the photo reader returned {(int)h.StatusCode!.Value}",
             TaskCanceledException or OperationCanceledException
                 => "the photo reader timed out",
+            InvalidOperationException
+                => "the photo reader is not set up on the server",
+            System.Text.Json.JsonException
+                => "the photo reader's answer could not be used",
             _ => "the photo reader could not be reached",
         };
 
@@ -1055,6 +855,10 @@ namespace Valuation.Api.Services
         /// <summary>Identifies a photo set, so a changed or added photo forces a re-read.</summary>
         private static string Fingerprint(IReadOnlyDictionary<string, string> photos) =>
             Fingerprint(photos, PromptVersion);
+
+        /// <summary>The same for one pass, which is also read again when its model changes.</summary>
+        private string Fingerprint(AiJob job, IReadOnlyDictionary<string, string> photos, string version) =>
+            Fingerprint(photos, $"{version}|{_ai.ModelFor(job)}");
 
         private static string Fingerprint(IReadOnlyDictionary<string, string> photos, string version)
         {

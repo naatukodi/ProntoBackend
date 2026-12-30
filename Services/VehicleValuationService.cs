@@ -1,4 +1,7 @@
+using System.Collections.Concurrent;
 using System.Net;
+using System.Security.Cryptography;
+using System.Text.Json;
 using Microsoft.Azure.Cosmos;
 using Valuation.Api.Models;
 using Valuation.Api.Repositories;
@@ -8,12 +11,22 @@ namespace Valuation.Api.Services
     public class VehicleValuationService : IVehicleValuationService
     {
         private readonly Container _container;
-        private readonly IChatGptRepository _chatGptRepo;
+        private readonly IOpenRouterRepository _ai;
         private readonly ILogger<VehicleValuationService> _logger;
+
+        /// <summary>How long "nothing on sale" stands before a page that needs the range searches again.</summary>
+        private static readonly TimeSpan NothingFoundStands = TimeSpan.FromDays(1);
+
+        /// <summary>
+        /// Searches running now, by case. AVO submit starts one and opens QC straight away, and
+        /// QC asks for the range too: it joins the running search instead of paying for a second.
+        /// Static because the service is created anew for every use.
+        /// </summary>
+        private static readonly ConcurrentDictionary<string, Task<VehicleValuation?>> InFlight = new();
 
         public VehicleValuationService(
             CosmosClient cosmosClient,
-            IChatGptRepository chatGptRepo,
+            IOpenRouterRepository ai,
             IConfiguration configuration,
             ILogger<VehicleValuationService> logger)
         {
@@ -25,7 +38,7 @@ namespace Valuation.Api.Services
             var databaseName = configuration["Cosmos:DatabaseId"] ?? "ValuationsDb";
             var containerName = configuration["Cosmos:ContainerId"] ?? "Valuations";
             _container = cosmosClient.GetContainer(databaseName, containerName);
-            _chatGptRepo = chatGptRepo;
+            _ai = ai;
             _logger = logger;
         }
 
@@ -39,7 +52,7 @@ namespace Valuation.Api.Services
         /// <summary>
         /// The stored market range, generating one on first use.
         ///
-        /// Previously every call hit OpenAI, which is why the one caller that existed
+        /// Previously every call hit the model, which is why the one caller that existed
         /// was a fire-and-forget on the AVO submit path — nobody wanted a page to wait
         /// on it. Returning what is already stored makes the endpoint cheap enough to
         /// call from the approval page itself, so a case whose warm-up failed is no
@@ -48,6 +61,20 @@ namespace Valuation.Api.Services
         public async Task<VehicleValuation?> EnsureAsync(
             string id, string vehicleNumber, string applicantContact,
             bool force = false, CancellationToken ct = default)
+        {
+            // The search does not take ct: a caller that gives up must not stop the search
+            // another one is waiting for, and an abandoned one still stores its answer.
+            var key = $"{id}|{vehicleNumber}|{applicantContact}";
+            var search = InFlight.GetOrAdd(key, _ =>
+                RunAsync(id, vehicleNumber, applicantContact, force, CancellationToken.None));
+
+            try { return await search; }
+            finally { InFlight.TryRemove(KeyValuePair.Create(key, search)); }
+        }
+
+        private async Task<VehicleValuation?> RunAsync(
+            string id, string vehicleNumber, string applicantContact,
+            bool force, CancellationToken ct)
         {
             var pk = GetPk(vehicleNumber, applicantContact);
 
@@ -85,7 +112,7 @@ namespace Valuation.Api.Services
             var (mfgYear, mfgMonth) = vd?.ResolveManufacture() ?? (null, null);
             var detailsDto = new VehicleDetailsAIDto
             {
-                Segment = doc.VehicleSegment,
+                Segment = VehicleType(doc.Stakeholder?.VehicleSegment ?? doc.VehicleSegment),
                 ClassOfVehicle = vd?.ClassOfVehicle,
                 BodyType = vd?.BodyType,
                 Make = vd?.Make ?? string.Empty,
@@ -107,7 +134,14 @@ namespace Valuation.Api.Services
                 Condition = ConditionSummary(doc.InspectionDetails)
             };
 
-            var ai = await _chatGptRepo.GetVehicleValuationAsync(detailsDto, ct);
+            // Nothing was on sale for exactly these details a short while ago. The same search
+            // would cost the same and find the same; a corrected detail is a new search.
+            var detailsHash = Fingerprint(detailsDto);
+            if (!force && stored?.DetailsHash == detailsHash &&
+                stored.GeneratedAt > DateTime.UtcNow - NothingFoundStands)
+                return ToResult(stored);
+
+            var ai = await _ai.GetVehicleValuationAsync(detailsDto, ct);
             if (ai is null)
             {
                 _logger.LogWarning("The valuation model returned nothing for {Valuation}.", id);
@@ -116,13 +150,26 @@ namespace Valuation.Api.Services
 
             if (!IsPlausible(ai, out var why))
             {
+                var foundNothing = ai is { LowRange: null, MidRange: null, HighRange: null };
+                if (foundNothing)
+                    _logger.LogInformation("No listings found for {Valuation}, so it has no market range.", id);
+                else
+                    _logger.LogWarning("Discarding market range for {Valuation}: {Reason}", id, why);
+
                 // Keep the raw answer so the failure is inspectable, but leave the numbers
                 // null. A wrong range that looks right is worse than no range: the old
                 // regex at least failed loudly to 0, whereas typed output has no tell.
-                _logger.LogWarning("Discarding market range for {Valuation}: {Reason}", id, why);
-                doc.ValuationResponse = new ValuationResponse { RawResponse = ai.Raw ?? string.Empty };
+                // The model's explanation is kept only when it found nothing, because the
+                // one that comes with a discarded range repeats the discarded numbers.
+                doc.ValuationResponse = new ValuationResponse
+                {
+                    RawResponse = ai.Raw ?? string.Empty,
+                    Rationale = foundNothing ? ai.Rationale : null,
+                    GeneratedAt = DateTime.UtcNow,
+                    DetailsHash = detailsHash
+                };
                 await SaveAsync(doc, pk, ct);
-                return null;
+                return ToResult(doc.ValuationResponse);
             }
 
             doc.ValuationResponse = new ValuationResponse
@@ -149,6 +196,23 @@ namespace Valuation.Api.Services
             Rationale = r.Rationale,
             Comparables = r.Comparables,
             GeneratedAt = r.GeneratedAt
+        };
+
+        private static string Fingerprint(VehicleDetailsAIDto details) =>
+            Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(details)))[..16];
+
+        /// <summary>
+        /// The case's vehicle type in words. The portal stores short codes, and without this
+        /// line a truck whose class was typed by hand was searched for among cars.
+        /// </summary>
+        private static string? VehicleType(string? segment) => segment?.Trim().ToLowerInvariant() switch
+        {
+            "cv" => "commercial vehicle (truck, tipper, trailer, pickup or other goods vehicle)",
+            "ce" => "construction equipment (excavator, loader, crane or similar)",
+            "four-wheeler" => "car, SUV or van",
+            "two-wheeler" => "motorcycle or scooter",
+            "three-wheeler" => "three-wheeler (passenger or cargo)",
+            var other => other
         };
 
         /// <summary>
@@ -194,6 +258,12 @@ namespace Valuation.Api.Services
             if (ai.LowRange is not > 0 || ai.MidRange is not > 0 || ai.HighRange is not > 0)
             {
                 why = "one or more bands missing or not positive";
+                return false;
+            }
+            if (ai.LowRange < 1000)
+            {
+                // No vehicle sells for this little: the answer was in thousands or lakhs.
+                why = $"amounts not in rupees ({ai.LowRange}/{ai.MidRange}/{ai.HighRange})";
                 return false;
             }
             if (ai.LowRange > ai.MidRange || ai.MidRange > ai.HighRange)

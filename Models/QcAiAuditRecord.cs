@@ -29,8 +29,8 @@
         public DateTime ReadAt { get; set; }
 
         /// <summary>
-        /// The vision models that produced this reading, e.g. "gpt-4o-mini, wheels
-        /// gpt-5-mini".
+        /// The vision models that produced this reading, one per pass, e.g. "identity
+        /// google/gemini-4-hydrogen, condition openai/gpt-6.1-terra, ...".
         ///
         /// Stored in its own right rather than left inside the fingerprint. The
         /// fingerprint is a hash built for cache identity and answers only "do these

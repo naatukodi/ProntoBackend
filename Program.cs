@@ -43,16 +43,14 @@ builder.Services.AddSwaggerGen(c =>
 
 // --- 2) Named HttpClients ---
 builder.Services.AddHttpClient();
-builder.Services.AddHttpClient("OpenAI", client =>
+// The AI jobs (QC photo checks, market prices) go through OpenRouter, each on its own
+// model: see OpenRouterRepository.
+builder.Services.AddHttpClient(OpenRouterRepository.HttpClientName, client =>
 {
-    client.BaseAddress = new Uri("https://api.openai.com/");
-    // Valuations search listing sites, and a slow search can run past HttpClient's
-    // 100-second default. The photo reads and Vehga Value set shorter limits per call.
-    client.Timeout = TimeSpan.FromMinutes(3);
+    client.BaseAddress = new Uri("https://openrouter.ai/api/");
+    client.Timeout = Timeout.InfiniteTimeSpan;   // every request sets its own limit
     client.DefaultRequestHeaders.Authorization =
-        new AuthenticationHeaderValue("Bearer", builder.Configuration["OpenAI:ApiKey"]);
-    client.DefaultRequestHeaders.Accept.Add(
-        new MediaTypeWithQualityHeaderValue("application/json"));
+        new AuthenticationHeaderValue("Bearer", builder.Configuration["OpenRouter:ApiKey"]);
 });
 
 // --- 3) Cosmos DB setup ---
@@ -128,7 +126,7 @@ builder.Services.AddScoped<IMisService, MisService>();
 builder.Services.AddHttpClient(nameof(PincodeTableService));
 builder.Services.AddSingleton<IPincodeTableService, PincodeTableService>();
 
-builder.Services.AddTransient<IChatGptRepository, ChatGptRepository>();
+builder.Services.AddTransient<IOpenRouterRepository, OpenRouterRepository>();
 
 // Case lookup by reference / vehicle / chassis / engine, across closed cases too.
 builder.Services.AddScoped<ICaseSearchService, CaseSearchService>();
